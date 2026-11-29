@@ -1,0 +1,29 @@
+# Migrations run out-of-band, with owner credentials, before this service is deployed:
+#
+#   MIGRATE_DATABASE_URL='postgres://owner:...' go run ./cmd/migrate up
+#
+# The web service is deliberately never given MIGRATE_DATABASE_URL. It runs with APP_ENV=prod,
+# and config.Load refuses to start if owner credentials are present, because the API must not
+# hold DDL rights. DATABASE_URL below is the app_rw role: subject to RLS, and unable to alter
+# the schema or rewrite schema_migrations.
+services:
+  - type: web
+    name: tenant-api
+    runtime: docker
+    plan: free
+    region: singapore
+    healthCheckPath: /readyz
+    autoDeploy: false
+    envVars:
+      - key: APP_ENV
+        value: prod
+      - key: PORT
+        value: "8080"
+      - key: LOG_LEVEL
+        value: info
+      - key: DATABASE_URL
+        sync: false
+      - key: REDIS_URL
+        sync: false
+      - key: JWT_SECRET
+        sync: false

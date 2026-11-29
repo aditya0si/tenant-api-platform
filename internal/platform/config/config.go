@@ -76,12 +76,58 @@ type Config struct {
 
 // Load reads and validates configuration from the environment.
 func Load() (Config, error) {
+	// APP_ENV gates every production-only check, so an unrecognised spelling must not
+	// silently behave like dev: "production" and "Prod" would otherwise bypass the JWT and
+	// owner-credential guards. Surrounding whitespace is trimmed because a value copied from
+	// a shell or a manifest commonly carries it; the values themselves stay case-sensitive.
+	// Unset still means dev, but an explicitly empty value is refused like any other.
+	env, envSet := os.LookupEnv("APP_ENV")
+	if !envSet {
+		env = "dev"
+	}
+	env = strings.TrimSpace(env)
+	switch env {
+	case "dev", "staging", "prod":
+	default:
+		return Config{}, fmt.Errorf(
+			"config: APP_ENV must be one of dev, staging or prod, got %q", env)
+	}
+
 	c := Config{
-		Env:                envOr("APP_ENV", "dev"),
+		Env:                env,
 		DatabaseURL:        os.Getenv("DATABASE_URL"),
 		MigrateDatabaseURL: os.Getenv("MIGRATE_DATABASE_URL"),
 		RedisURL:           envOr("REDIS_URL", "redis://localhost:6379/0"),
 		LogLevel:           envOr("LOG_LEVEL", "info"),
+	}
+
+	// The owner credential is for cmd/migrate, which runs out-of-band and exits. A production
+	// API or worker that also holds it has removed the separation the two roles exist to
+	// create: a leaked DSN, a careless injection, or a future query with DDL in it would
+	// carry rights the application is not supposed to have. Dev keeps both in one .env for
+	// convenience; prod must not, so this is a startup failure rather than a warning.
+	// Presence, not non-emptiness, is the test: an empty value still means the deployment
+	// intended to inject the owner credential, and accepting it would let a typo pass as a
+	// clean configuration.
+	if c.Env == "prod" {
+		if _, present := os.LookupEnv("MIGRATE_DATABASE_URL"); present {
+			return Config{}, fmt.Errorf(
+				"config: MIGRATE_DATABASE_URL is set while APP_ENV=prod; the API process must never " +
+					"receive owner credentials. Run migrations out-of-band with cmd/migrate and " +
+					"remove MIGRATE_DATABASE_URL from this process's environment")
+		}
+
+		// This override is the local test-harness escape hatch that lets a privileged role
+		// start despite the row-level-security assertions. Production has no legitimate use
+		// for it: unlike a missing JWT secret it would not fail later, it would make every
+		// tenant policy decorative from the first request. The name matches
+		// db.AllowPrivilegedRoleEnv; it is spelled out here to keep config free of a
+		// dependency on the database package.
+		if os.Getenv("ALLOW_PRIVILEGED_DB_ROLE") != "" {
+			return Config{}, fmt.Errorf(
+				"config: ALLOW_PRIVILEGED_DB_ROLE is set while APP_ENV=prod; this override exists " +
+					"for local test harnesses and must not exist in production")
+		}
 	}
 
 	port, err := intEnv("PORT", 8080)

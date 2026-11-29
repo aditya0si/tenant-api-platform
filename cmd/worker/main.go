@@ -93,6 +93,14 @@ func run() error {
 		return err
 	}
 
+	// The worker reaches across tenants by policy (app.worker), so a table that lost FORCE RLS
+	// or its policy would widen that reach without changing a single query. The API checks
+	// this too, but the two processes deploy independently; neither may assume the other
+	// booted first.
+	if err := db.AssertRLSActive(startupCtx, pool, log); err != nil {
+		return err
+	}
+
 	// The guard is constructed rather than reused from configuration: SSRF protection is not a
 	// setting an operator can weaken. The loopback exception does not exist here — a tenant's
 	// webhook URL is never allowed to reach this process's own host, and the test constructor is

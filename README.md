@@ -66,6 +66,110 @@ go run ./cmd/worker
 
 `make up`, `make migrate`, `make seed`, and `make sweep` wrap the same commands.
 
+## Deployed instance
+
+**URL:** `$HOST` — placeholder for the deployed service URL (current instance: https://tenant-api-w6g0.onrender.com).
+The blueprint is [`render.yaml`](render.yaml): one Docker web service on Render's free plan in
+Singapore, deployed from this repository. Postgres is a Neon project (`tenant-api`), and the
+database is migrated out-of-band before each deploy.
+
+**Cold start is expected.** The free tier sleeps after 15 minutes without traffic. The first request after that may take **30–60 seconds** while the instance wakes, and `/readyz` returns 503 during that window. A slow first response is the plan, not a broken deployment.
+
+**What `/readyz` actually reports.** `200` with `"redis":"unreachable","status":"degraded"` when
+the database is reachable and Redis is not — this deployment currently has no Redis, so rate
+limiting is advertised as degraded in the `X-RateLimit-Degraded: true` response header rather
+than silently absent. It reports `503` only when Postgres itself cannot be reached.
+
+**Migrations run out-of-band, before deploy.** `cmd/migrate up` runs as a separate step with owner
+credentials (`MIGRATE_DATABASE_URL`); it is never invoked by the web service. The running service
+receives only `DATABASE_URL`, which must authenticate as `app_rw` — a role with no ownership of
+the tables and no DDL rights. That is a provisioning requirement, not something the process can
+grant itself: the startup assertion can prove the role is neither superuser nor `BYPASSRLS`, but
+it cannot prove every grant was withheld, so treat the role's privileges as part of the deploy
+checklist. With `APP_ENV=prod`,
+`config.Load` refuses to start if `MIGRATE_DATABASE_URL` is present at all, so the owner credential
+cannot be added "just in case". The same startup checks refuse a privileged role and any table
+that has lost `ENABLE`/`FORCE ROW LEVEL SECURITY` or has no policy at all. They verify presence,
+not policy semantics: a policy that permits everything would still pass, so the isolation tests —
+which execute the real queries — remain the authority on behaviour.
+
+### Review sequence
+
+Requires `curl` and `jq`.
+
+```bash
+HOST='https://tenant-api-w6g0.onrender.com'
+SUFFIX=$(date +%s)
+```
+
+Register two tenants. Registration creates a personal tenant and normally returns a session. When
+the first login cannot be completed the same endpoint returns `201` with the tenant and a `note`
+instead of tokens — the snippet below falls back to `POST /v1/auth/login` in that case.
+
+```bash
+for who in a b; do
+  curl -sS -X POST "$HOST/v1/auth/register" \
+    -H 'Content-Type: application/json' \
+    -d "{\"email\":\"reviewer-$who-$SUFFIX@example.com\",\"password\":\"correct-horse-battery-staple\",\"tenant_name\":\"Reviewer $who\"}" \
+    > "/tmp/tenant-$who.json"
+done
+
+# Falls back to /v1/auth/login when register returns no session.
+for who in a b; do
+  TOKEN=$(jq -r '.data.access_token // empty' "/tmp/tenant-$who.json")
+  if [ -z "$TOKEN" ]; then
+    TOKEN=$(curl -sS -X POST "$HOST/v1/auth/login" \
+      -H 'Content-Type: application/json' \
+      -d "{\"email\":\"reviewer-$who-$SUFFIX@example.com\",\"password\":\"correct-horse-battery-staple\"}" \
+      | jq -r '.data.access_token')
+  fi
+  echo "$TOKEN" > "/tmp/token-$who"
+done
+
+TOKEN_A=$(cat /tmp/token-a)
+TOKEN_B=$(cat /tmp/token-b)
+TENANT_A=$(jq -r '.data.tenants[0].tenant_id' /tmp/tenant-a.json)
+TENANT_B=$(jq -r '.data.tenants[0].tenant_id' /tmp/tenant-b.json)
+```
+
+List tenant A's projects — `200`:
+
+```bash
+curl -sS -o /dev/null -w '%{http_code}\n' \
+  "$HOST/v1/tenants/$TENANT_A/projects" \
+  -H "Authorization: Bearer $TOKEN_A"
+# 200
+```
+
+Cross-tenant probe: A's token against B's tenant id — **404 by design, not 403**. A 403 would
+confirm that the tenant exists; 404 leaves a non-member unable to tell.
+
+```bash
+curl -sS -o /dev/null -w '%{http_code}\n' \
+  "$HOST/v1/tenants/$TENANT_B/projects" \
+  -H "Authorization: Bearer $TOKEN_A"
+# 404
+```
+
+Idempotent replay: send the same `Idempotency-Key` and body twice. The first creates the project
+(`201`); the second returns the recorded response with `Idempotent-Replay: true` and creates no
+second project.
+
+```bash
+KEY="review-$SUFFIX"
+for i in 1 2; do
+  curl -sS -D - -o /dev/null -X POST \
+    "$HOST/v1/tenants/$TENANT_A/projects" \
+    -H "Authorization: Bearer $TOKEN_A" \
+    -H 'Content-Type: application/json' \
+    -H "Idempotency-Key: $KEY" \
+    -d '{"name":"Reviewer Probe"}' \
+    | grep -i '^idempotent-replay:' || true
+done
+# first call: no header; second call: idempotent-replay: true
+# Render terminates TLS and lowercases header names, so match case-insensitively.
+```
+
 ## Tests
 
 ```bash
@@ -149,12 +253,13 @@ sessions expire with the access-token TTL, and `load/sessions.json` stays out of
 M0–M8 are implemented, tested, and committed: tenancy, authentication, projects, invoices,
 idempotency, rate limiting, audit, webhooks, and API-key management. CI is green on `main`.
 
-Not done yet, and stated rather than implied: a deployed instance. Tracing is correlation-id
-propagation, not OpenTelemetry — no span is created or exported, and
+Deployment configuration is defined in [`render.yaml`](render.yaml) and the reviewer flow is
+above; the instance URL is parameterized as `$HOST`, so the same sequence works after a redeploy.
+Tracing is correlation-id propagation, not OpenTelemetry — no span is created or exported, and
 [`docs/DESIGN.md`](docs/DESIGN.md) says so rather than implying otherwise.
 
-Cost per request and uptime are deliberately absent from this README: with no deployment there is
-nothing to measure, and an invented number would be worse than a missing one.
+Cost per request and uptime are deliberately absent: the placeholder has no traffic to measure,
+and an invented number would be worse than a missing one.
 
 ## License
 

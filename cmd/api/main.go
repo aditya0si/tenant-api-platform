@@ -98,6 +98,16 @@ func run() error {
 		return err
 	}
 
+	// The role assertion proves this connection is not one of the privileged roles. It does
+	// not prove the policies are in force: an owner bypasses them without FORCE, and a table
+	// can lose its policy while every isolation test still passes — those tests exercise the
+	// application's own filtering, not this catalog state. Refusing to serve is the only
+	// response that makes the gap visible at deploy time rather than at the first forgotten
+	// predicate.
+	if err := db.AssertRLSActive(ctx, pool, log); err != nil {
+		return err
+	}
+
 	rdb, err := cache.NewClient(cfg.RedisURL)
 	if err != nil {
 		// Redis is not required: the rate limiter fails open without it. It is
